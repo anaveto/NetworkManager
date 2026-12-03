@@ -134,6 +134,7 @@ typedef struct {
     bool scan_explicit_allowed : 1;
     bool scan_explicit_requested : 1;
     bool ssid_found : 1;
+    bool handshake_started : 1;
     bool hidden_probe_scan_warn : 1;
 
     bool addressing_running_indicated : 1;
@@ -2576,6 +2577,10 @@ supplicant_iface_state(NMDeviceWifi              *self,
         && new_state <= NM_SUPPLICANT_INTERFACE_STATE_COMPLETED)
         priv->ssid_found = TRUE;
 
+    if (new_state >= NM_SUPPLICANT_INTERFACE_STATE_4WAY_HANDSHAKE
+        && new_state <= NM_SUPPLICANT_INTERFACE_STATE_COMPLETED)
+        priv->handshake_started = TRUE;
+
     if (old_state == NM_SUPPLICANT_INTERFACE_STATE_STARTING)
         recheck_p2p_availability(self);
 
@@ -2987,8 +2992,10 @@ supplicant_connection_timeout_cb(gpointer user_data)
     NMDevice            *device = NM_DEVICE(user_data);
     NMDeviceWifi        *self   = NM_DEVICE_WIFI(user_data);
     NMDeviceWifiPrivate *priv   = NM_DEVICE_WIFI_GET_PRIVATE(self);
-    NMActRequest        *req;
-    NMConnection        *connection;
+    NMActRequest              *req;
+    NMConnection              *connection;
+    NMSettingWirelessSecurity *s_wsec;
+    const char                *key_mgmt = NULL;
 
     cleanup_association_attempt(self, TRUE);
 
@@ -3023,7 +3030,13 @@ supplicant_connection_timeout_cb(gpointer user_data)
 
     g_assert(priv->mode == _NM_802_11_MODE_INFRA);
 
-    if (priv->ssid_found && nm_connection_get_setting_wireless_security(connection)) {
+    s_wsec = nm_connection_get_setting_wireless_security(connection);
+    if (s_wsec)
+        key_mgmt = nm_setting_wireless_security_get_key_mgmt(s_wsec);
+
+    /* As in need_new_wpa_psk(), a bad PSK shows only from the 4-way handshake on */
+    if (priv->ssid_found && s_wsec
+        && (priv->handshake_started || !NM_IN_STRSET(key_mgmt, "wpa-psk", "sae"))) {
         guint64  timestamp   = 0;
         gboolean new_secrets = TRUE;
 
@@ -3510,7 +3523,8 @@ act_stage2_config(NMDevice *device, NMDeviceStateReason *out_failure_reason)
               nm_connection_get_id(connection));
     }
 
-    priv->ssid_found = FALSE;
+    priv->ssid_found        = FALSE;
+    priv->handshake_started = FALSE;
 
     /* Supplicant requires an initial frequency for Ad-Hoc, Hotspot and Mesh;
      * if the user didn't specify one and we didn't find an AP that matched
